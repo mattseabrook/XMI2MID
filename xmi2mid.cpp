@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -90,8 +91,7 @@ std::vector<std::uint8_t> read_file(const std::filesystem::path& path)
     return bytes;
 }
 
-void write_conversion(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath,
-                      std::span<const std::uint8_t> midiData, std::size_t index)
+void write_conversion(const std::filesystem::path& outputPath, std::span<const std::uint8_t> midiData)
 {
     std::ofstream file(outputPath, std::ios::binary);
     if (!file)
@@ -105,15 +105,13 @@ void write_conversion(const std::filesystem::path& inputPath, const std::filesys
     {
         throw std::runtime_error("Cannot write output file " + outputPath.string());
     }
-    std::cout << "Converted sequence " << index << " from "
-              << inputPath.string() << " to " << outputPath.string() << '\n';
 }
 
 void convert_file(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath,
                   std::size_t index)
 {
     const auto xmiData = read_file(inputPath);
-    write_conversion(inputPath, outputPath, xmi2mid::convert(xmiData, index), index);
+    write_conversion(outputPath, xmi2mid::convert(xmiData, index));
 }
 
 std::size_t parse_sequence_index(std::string_view text)
@@ -314,19 +312,21 @@ SequencePaths sequence_paths(const std::filesystem::path& inputPath,
     return {outputTarget.parent_path() / stem, extension, width};
 }
 
-void print_sequence_list(const std::filesystem::path& inputPath, const std::vector<xmi2mid::sequence_info>& sequences)
+void print_sequence_list(std::size_t fileIndex, const std::filesystem::path& inputPath,
+                         const std::vector<xmi2mid::sequence_info>& sequences,
+                         const std::filesystem::path& outputDirectory)
 {
-    std::cout << inputPath.string() << ": " << sequences.size() << " sequence(s)\n";
+    std::cout << '[' << std::setw(7) << fileIndex << "] " << inputPath.string() << '\n'
+              << "[SEQ:IDX] [XMID:OFF|XMID:LEN] [EVNT:OFF|EVNT:LEN] [TIMB|RBRN]\n";
     for (const xmi2mid::sequence_info& sequence : sequences)
     {
-        std::cout << "  [" << sequence.index << "] "
-                  << "FORM offset " << sequence.form_offset
-                  << ", FORM bytes " << sequence.form_size
-                  << ", EVNT offset " << sequence.event_offset
-                  << ", EVNT bytes " << sequence.event_size
-                  << ", TIMB " << (sequence.has_timb ? "yes" : "no")
-                  << ", RBRN " << (sequence.has_rbrn ? "yes" : "no") << '\n';
+        std::cout << '[' << std::setw(7) << sequence.index
+                  << "] [" << std::setw(8) << sequence.form_offset << '|' << std::setw(8) << sequence.form_size
+                  << "] [" << std::setw(8) << sequence.event_offset << '|' << std::setw(8) << sequence.event_size
+                  << "] [" << (sequence.has_timb ? " on " : "    ") << '|'
+                  << (sequence.has_rbrn ? " on " : "    ") << "]\n";
     }
+    std::cout << '[' << std::setw(7) << sequences.size() << "] " << outputDirectory.string() << "\n\n";
 }
 
 std::vector<std::filesystem::path> collect_input_files(const BatchOptions& options,
@@ -429,7 +429,7 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
             sequenceCount += sequences.size();
             if (options.list)
             {
-                print_sequence_list(inputPath, sequences);
+                print_sequence_list(sourceCount - 1, inputPath, sequences, options.outputDirectory);
             }
             if (!options.all && !options.sequenceIndex)
             {
@@ -455,7 +455,7 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
                 {
                     throw std::runtime_error("Multiple inputs produce " + outputPath.string());
                 }
-                write_conversion(inputPath, outputPath, midiData, index);
+                write_conversion(outputPath, midiData);
                 ++outputCount;
             };
 
@@ -485,8 +485,9 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
         std::cerr << "Error: No XMI files found\n";
         return 1;
     }
-    std::cout << sourceCount << " XMI file(s), " << sequenceCount << " sequence(s), "
-              << outputCount << " MIDI file(s) written\n";
+    std::cout << "[XMI:CNT] [ SEQ:CNT| MID:CNT] [DST:DIR]\n"
+              << '[' << std::setw(7) << sourceCount << "] [" << std::setw(8) << sequenceCount
+              << '|' << std::setw(8) << outputCount << "] " << options.outputDirectory.string() << '\n';
     return failed ? 1 : 0;
 }
 
@@ -530,7 +531,7 @@ int main(int argc, char* argv[])
         {
             const std::filesystem::path inputPath = argv[2];
             const auto xmiData = read_file(inputPath);
-            print_sequence_list(inputPath, xmi2mid::sequence_infos(xmiData));
+            print_sequence_list(0, inputPath, xmi2mid::sequence_infos(xmiData), ".");
             return 0;
         }
 
@@ -563,7 +564,7 @@ int main(int argc, char* argv[])
 
             for (std::size_t index = 0; index < midiFiles.size(); ++index)
             {
-                write_conversion(inputPath, paths(index), midiFiles[index], index);
+                write_conversion(paths(index), midiFiles[index]);
             }
             return 0;
         }
