@@ -56,6 +56,13 @@
 #include <utility>
 #include <vector>
 
+#ifndef EXIT_FAILURE
+#define EXIT_FAILURE 1
+#endif
+#ifndef EXIT_SUCCESS
+#define EXIT_SUCCESS 0
+#endif
+
 namespace
 {
 struct BatchOptions
@@ -579,12 +586,12 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
     if (sourceCount == 0)
     {
         std::cerr << "Error: No XMI files found\n";
-        return 1;
+        exit(EXIT_FAILURE);
     }
     std::cout << "[XMI:CNT] [ SEQ:CNT| MID:CNT] [DST:DIR]\n"
               << '[' << std::setw(7) << sourceCount << "] [" << std::setw(8) << sequenceCount
               << '|' << std::setw(8) << outputCount << "] " << options.outputDirectory.string() << '\n';
-    return failed ? 1 : 0;
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 void print_usage(const char* program)
@@ -609,7 +616,7 @@ int main(int argc, char* argv[])
     if (argc < 2)
     {
         print_usage(argv[0]);
-        return 1;
+        exit(EXIT_FAILURE);
     }
 
     try
@@ -619,7 +626,7 @@ int main(int argc, char* argv[])
         if (command == "--help" || command == "-h")
         {
             print_usage(argv[0]);
-            return 0;
+            exit(EXIT_SUCCESS);
         }
 
         if (command == "--list" && argc == 3 && !is_option(argv[2]) &&
@@ -628,7 +635,7 @@ int main(int argc, char* argv[])
             const std::filesystem::path inputPath = argv[2];
             const auto xmiData = read_file(inputPath);
             print_sequence_list(0, inputPath, xmi2mid::sequence_infos(xmiData), ".");
-            return 0;
+            exit(EXIT_SUCCESS);
         }
 
         if (command == "--sequence" && argc == 5 &&
@@ -637,7 +644,7 @@ int main(int argc, char* argv[])
         {
             const std::size_t sequenceIndex = parse_sequence_index(argv[2]);
             convert_file(argv[3], argv[4], sequenceIndex);
-            return 0;
+            exit(EXIT_SUCCESS);
         }
 
         if (command == "--all" && argc == 4 && !is_option(argv[2]) && !is_option(argv[3]))
@@ -651,7 +658,7 @@ int main(int argc, char* argv[])
                 options.recursive = true;
                 options.outputDirectory = outputTarget;
                 options.inputs.push_back(inputPath);
-                return run_batch(options, inputPath);
+                exit(run_batch(options, inputPath));
             }
 
             const auto xmiData = read_file(inputPath);
@@ -662,26 +669,26 @@ int main(int argc, char* argv[])
             {
                 write_conversion(paths(index), midiFiles[index]);
             }
-            return 0;
+            exit(EXIT_SUCCESS);
         }
 
         if (argc == 3 && !is_option(command) && !is_option(argv[2]))
         {
             convert_file(argv[1], argv[2], 0);
-            return 0;
+            exit(EXIT_SUCCESS);
         }
 
         const auto options = parse_batch_options(argc, argv);
         if (options.help || options.inputs.empty())
         {
             print_usage(argv[0]);
-            return options.help ? 0 : 1;
+            exit(options.help ? EXIT_SUCCESS : EXIT_FAILURE);
         }
-        return run_batch(options);
+        exit(run_batch(options));
     }
     catch (const std::exception& error)
     {
         std::cerr << "Error: " << error.what() << '\n';
-        return 1;
+        exit(EXIT_FAILURE);
     }
 }

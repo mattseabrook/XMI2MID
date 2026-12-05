@@ -52,7 +52,7 @@ publish() {
 
 build_linux() {
     local compiler="${CXX_LINUX:-${CXX:-}}"
-    local flags=(-std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
+    local flags=(-std=c++20 -Os -DNDEBUG -Wall -Wextra -Wpedantic -fno-rtti -ftree-vectorize -fopenmp -fdata-sections -ffunction-sections -Wl,-s -Wl,--gc-sections -Wl,--print-gc-sections)
     [[ "$native_target" == linux || -n "${CXX_LINUX:-}" ]] ||
         die 'Cross-Linux builds require CXX_LINUX and a Linux toolchain/sysroot.'
     if [[ -z "$compiler" ]]; then
@@ -133,7 +133,7 @@ build_windows() {
     (
         cd -- "$build_dir"
         local target=--target=x86_64-pc-windows-msvc
-        clang-cl "$target" /c /std:c++20 /EHsc /MT /O2 /DNDEBUG /W4 /utf-8 \
+        clang-cl "$target" /c /std:c++20 /GR- /EHsc /MT /Os /openmp /DNDEBUG /W4 /utf-8 \
             ${windows_includes[@]+"${windows_includes[@]}"} ${extra_cxxflags[@]+"${extra_cxxflags[@]}"} \
             -o xmi2mid.obj -- "$(windows_path "$source_file")"
         clang-cl "$target" -fuse-ld=lld-link xmi2mid.obj -o xmi2mid.exe /link \
@@ -148,7 +148,7 @@ build_windows() {
 build_macos() {
     local compiler="${CXX_MACOS:-}" sdk="${SDKROOT:-}" arch="${MACOS_ARCH:-}"
     local minimum="${MACOSX_DEPLOYMENT_TARGET:-}"
-    local flags=(-std=c++20 -stdlib=libc++ -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
+    local flags=(-std=c++20 -stdlib=libc++ -Os -DNDEBUG -fno-rtti -fopenmp -ftree-vectorize -fdata-section -ffunction-sections -Wl,--gc-sections -Wl,--print-gc-sections -Wall -Wextra -Wpedantic)
     if [[ -n "$arch" && "$arch" != x86_64 && "$arch" != arm64 ]]; then
         die 'MACOS_ARCH must be x86_64 or arm64.'
     fi
