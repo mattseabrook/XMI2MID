@@ -35,6 +35,7 @@
 #include "xmi2mid.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -74,9 +76,69 @@ struct BatchOptions
     std::vector<std::filesystem::path> inputs;
 };
 
-std::vector<std::uint8_t> read_file(const std::filesystem::path& path)
+bool has_xmi_chunks(std::ifstream& file, std::uintmax_t fileSize, const std::filesystem::path& path)
+{
+    std::array<std::uint8_t, 8> header;
+    std::uintmax_t remaining = fileSize;
+    while (remaining >= header.size())
+    {
+        if (!file.read(reinterpret_cast<char*>(header.data()), header.size()))
+        {
+            throw std::runtime_error("Cannot read input file " + path.string());
+        }
+        remaining -= header.size();
+        const std::uintmax_t length = xmi2mid::detail::read_be(header.data() + 4, 4);
+        if (length > remaining)
+        {
+            return false;
+        }
+
+        const auto tag = xmi2mid::detail::fourcc(header.data());
+        std::uintmax_t consumed = 0;
+        if (tag == "FORM" || tag == "CAT ")
+        {
+            std::array<std::uint8_t, 4> type;
+            if (length < type.size())
+            {
+                return false;
+            }
+            if (!file.read(reinterpret_cast<char*>(type.data()), type.size()))
+            {
+                throw std::runtime_error("Cannot read input file " + path.string());
+            }
+            if (xmi2mid::detail::fourcc(type.data()) == "XMID")
+            {
+                return true;
+            }
+            consumed = type.size();
+        }
+
+        const auto paddedLength = length + (length % 2 != 0 && length < remaining);
+        remaining -= paddedLength;
+        if (remaining < header.size())
+        {
+            break;
+        }
+        if (!file.seekg(static_cast<std::streamoff>(paddedLength - consumed), std::ios::cur))
+        {
+            throw std::runtime_error("Cannot read input file " + path.string());
+        }
+    }
+    return false;
+}
+
+std::vector<std::uint8_t> read_file(const std::filesystem::path& path, bool probe = false)
 {
     const std::uintmax_t fileSize = std::filesystem::file_size(path);
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+    {
+        throw std::runtime_error("Cannot open input file " + path.string());
+    }
+    if (probe && !has_xmi_chunks(file, fileSize, path))
+    {
+        return {};
+    }
     if (fileSize > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()) ||
         fileSize > std::numeric_limits<std::size_t>::max())
     {
@@ -84,14 +146,9 @@ std::vector<std::uint8_t> read_file(const std::filesystem::path& path)
     }
 
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fileSize));
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-    {
-        throw std::runtime_error("Cannot open input file " + path.string());
-    }
-
     if (!bytes.empty() &&
-        !file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+        ((probe && !file.seekg(0)) ||
+         !file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))))
     {
         throw std::runtime_error("Cannot read input file " + path.string());
     }
@@ -100,6 +157,11 @@ std::vector<std::uint8_t> read_file(const std::filesystem::path& path)
 
 void write_conversion(const std::filesystem::path& outputPath, std::span<const std::uint8_t> midiData)
 {
+    const auto parent = outputPath.parent_path();
+    if (!parent.empty())
+    {
+        std::filesystem::create_directories(parent);
+    }
     std::ofstream file(outputPath, std::ios::binary);
     if (!file)
     {
@@ -298,7 +360,7 @@ struct SequencePaths
 SequencePaths sequence_paths(const std::filesystem::path& inputPath,
                              const std::filesystem::path& outputTarget, std::size_t count)
 {
-    const auto width = std::max<std::size_t>(2, std::to_string(count - 1).size());
+    const auto width = std::max<std::size_t>(2, std::to_string(count == 0 ? 0 : count - 1).size());
     if (std::filesystem::is_directory(outputTarget))
     {
         return {outputTarget / inputPath.stem(), ".mid", width};
@@ -336,57 +398,56 @@ void print_sequence_list(std::size_t fileIndex, const std::filesystem::path& inp
     std::cout << '[' << std::setw(7) << sequences.size() << "] " << outputDirectory.string() << "\n\n";
 }
 
-std::vector<std::filesystem::path> collect_input_files(const BatchOptions& options,
-                                                       const std::filesystem::path& excludedDirectory)
+void collect_input_files(const std::filesystem::path& input, const BatchOptions& options,
+                         std::vector<std::filesystem::path>& files)
 {
-    std::vector<std::filesystem::path> files;
-    for (const auto& input : options.inputs)
+    const auto status = std::filesystem::status(input);
+    if (std::filesystem::is_regular_file(status))
     {
-        const auto status = std::filesystem::status(input);
-        if (std::filesystem::is_regular_file(status))
-        {
-            files.push_back(input);
-        }
-        else if (std::filesystem::is_directory(status))
-        {
-            const auto first = static_cast<std::ptrdiff_t>(files.size());
-            auto add_file = [&](const std::filesystem::directory_entry& entry)
-            {
-                if (entry.is_regular_file())
-                {
-                    files.push_back(entry.path());
-                }
-            };
+        files.push_back(input);
+        return;
+    }
+    if (!std::filesystem::is_directory(status))
+    {
+        throw std::runtime_error("Cannot read input path " + input.string());
+    }
 
-            if (options.recursive)
-            {
-                for (auto entry = std::filesystem::recursive_directory_iterator(input);
-                     entry != std::filesystem::recursive_directory_iterator(); ++entry)
-                {
-                    if (!excludedDirectory.empty() && entry->is_directory() &&
-                        std::filesystem::canonical(entry->path()) == excludedDirectory)
-                    {
-                        entry.disable_recursion_pending();
-                        continue;
-                    }
-                    add_file(*entry);
-                }
-            }
-            else
-            {
-                for (const auto& entry : std::filesystem::directory_iterator(input))
-                {
-                    add_file(entry);
-                }
-            }
-            std::sort(files.begin() + first, files.end());
-        }
-        else
+    if (!options.recursive)
+    {
+        for (const auto& entry : std::filesystem::directory_iterator(input))
         {
-            throw std::runtime_error("Cannot read input path " + input.string());
+            if (entry.is_regular_file())
+            {
+                files.push_back(entry.path());
+            }
+        }
+        return;
+    }
+
+    std::filesystem::path excludedDirectory;
+    if (options.all || options.sequenceIndex)
+    {
+        const auto output = std::filesystem::weakly_canonical(options.outputDirectory);
+        const auto relative = output.lexically_relative(std::filesystem::canonical(input));
+        if (!relative.empty() && relative != "." && *relative.begin() != "..")
+        {
+            excludedDirectory = output;
         }
     }
-    return files;
+
+    for (auto entry = std::filesystem::recursive_directory_iterator(input);
+         entry != std::filesystem::recursive_directory_iterator(); ++entry)
+    {
+        if (!excludedDirectory.empty() && entry->is_directory() &&
+            std::filesystem::canonical(entry->path()) == excludedDirectory)
+        {
+            entry.disable_recursion_pending();
+        }
+        else if (entry->is_regular_file())
+        {
+            files.push_back(entry->path());
+        }
+    }
 }
 
 bool has_xmi_extension(const std::filesystem::path& path)
@@ -400,15 +461,32 @@ bool has_xmi_extension(const std::filesystem::path& path)
 
 int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDirectory = {})
 {
-    const auto excludedDirectory = sourceDirectory.empty() ? std::filesystem::path{} :
-        std::filesystem::weakly_canonical(options.outputDirectory);
-    const auto files = collect_input_files(options, excludedDirectory);
+    bool failed = false;
+    std::vector<std::filesystem::path> files;
+    for (const auto& input : options.inputs)
+    {
+        const auto first = static_cast<std::ptrdiff_t>(files.size());
+        try
+        {
+            collect_input_files(input, options, files);
+        }
+        catch (const std::bad_alloc&)
+        {
+            throw;
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "Error: " << input.string() << ": " << error.what() << '\n';
+            failed = true;
+        }
+        std::sort(files.begin() + first, files.end());
+    }
+
     std::set<std::filesystem::path> seenInputs;
     std::set<std::filesystem::path> writtenOutputs;
     std::size_t sourceCount = 0;
     std::size_t sequenceCount = 0;
     std::size_t outputCount = 0;
-    bool failed = false;
     for (const auto& inputPath : files)
     {
         try
@@ -417,7 +495,12 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
             {
                 continue;
             }
-            const auto xmiData = read_file(inputPath);
+            const bool xmiExtension = has_xmi_extension(inputPath);
+            const auto xmiData = read_file(inputPath, !xmiExtension);
+            if (!xmiExtension && xmiData.empty())
+            {
+                continue;
+            }
             std::vector<xmi2mid::sequence_info> sequences;
             try
             {
@@ -425,7 +508,7 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
             }
             catch (const std::runtime_error&)
             {
-                if (has_xmi_extension(inputPath))
+                if (xmiExtension)
                 {
                     throw;
                 }
@@ -458,11 +541,20 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
             const auto write_sequence = [&](std::span<const std::uint8_t> midiData, std::size_t index)
             {
                 const auto outputPath = paths(index);
-                if (!writtenOutputs.insert(std::filesystem::weakly_canonical(outputPath)).second)
+                const auto [claim, inserted] = writtenOutputs.insert(std::filesystem::weakly_canonical(outputPath));
+                if (!inserted)
                 {
                     throw std::runtime_error("Multiple inputs produce " + outputPath.string());
                 }
-                write_conversion(outputPath, midiData);
+                try
+                {
+                    write_conversion(outputPath, midiData);
+                }
+                catch (...)
+                {
+                    writtenOutputs.erase(claim);
+                    throw;
+                }
                 ++outputCount;
             };
 
@@ -481,7 +573,11 @@ int run_batch(const BatchOptions& options, const std::filesystem::path& sourceDi
                 write_sequence(xmi2mid::detail::convert_sequence(xmiData, sequences[index]), index);
             }
         }
-        catch (const std::runtime_error& error)
+        catch (const std::bad_alloc&)
+        {
+            throw;
+        }
+        catch (const std::exception& error)
         {
             std::cerr << "Error: " << inputPath.string() << ": " << error.what() << '\n';
             failed = true;
