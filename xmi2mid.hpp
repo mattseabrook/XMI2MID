@@ -177,7 +177,7 @@ inline void check_sequence_index(std::size_t index, std::size_t count)
 inline std::uint32_t read_varlen(const std::uint8_t*& cursor, const std::uint8_t* end)
 {
     std::uint32_t value = 0;
-    for (int byteCount = 0; byteCount < 5; ++byteCount)
+    for (int byteCount = 0; byteCount < 4; ++byteCount)
     {
         need_bytes(cursor, end, 1, "variable-length integer");
         const std::uint8_t byte = *cursor++;
@@ -219,12 +219,12 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
         std::uint8_t note;
     };
 
-    constexpr std::size_t MaxNoteOffs = 1000;
     constexpr std::uint32_t DefaultTempo = 120;
     constexpr std::uint32_t XmiFreq = 120;
     constexpr std::uint32_t DefaultQuarterNoteMicros = 60 * 1'000'000 / DefaultTempo;
     constexpr std::uint16_t MidiTimebase = 960;
-    constexpr std::uint32_t TickScale = MidiTimebase / (XmiFreq * 60 / DefaultTempo);
+    constexpr std::uint64_t TickNumerator = MidiTimebase * 1'000'000ULL / XmiFreq;
+    constexpr std::uint64_t MaxMidiDelta = 0x0FFFFFFF;
     constexpr std::size_t TrackLengthOffset = 18;
     constexpr std::array<std::uint8_t, 22> MidiHeader{
         'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1,
@@ -240,13 +240,13 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
     midi.reserve(MidiHeader.size() + 2 * inputSize);
     midi.insert(midi.end(), MidiHeader.begin(), MidiHeader.end());
 
-    std::array<NoteOffEvent, MaxNoteOffs> noteOffs;
-    auto first = noteOffs.begin();
-    auto last = first;
+    std::vector<NoteOffEvent> noteOffs;
     std::uint64_t tick = 0;
+    std::uint64_t emittedTick = 0;
     std::uint32_t noteOrder = 0;
     std::uint32_t quarterNoteMicros = DefaultQuarterNoteMicros;
-    bool expectDelta = true;
+    std::uint64_t tempoRemainder = quarterNoteMicros / 2;
+    bool explicitEnd = false;
 
     // Keep the order in which notes started when their end ticks match.
     const auto later = [](const NoteOffEvent& left, const NoteOffEvent& right)
@@ -254,26 +254,31 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
         return left.tick != right.tick ? left.tick > right.tick : left.order > right.order;
     };
 
-    const auto append_delta = [&](std::uint32_t delta)
+    const auto append_delta = [&](std::uint64_t eventTick)
     {
-        if (quarterNoteMicros == 0)
+        const auto delta = eventTick - emittedTick;
+        if (delta > (std::numeric_limits<std::uint64_t>::max() - tempoRemainder) / TickNumerator)
         {
-            throw std::runtime_error("Invalid MIDI tempo: zero quarter-note length");
+            throw std::runtime_error("MIDI delta is too large");
         }
 
-        std::uint32_t value = delta * TickScale;
-        if (quarterNoteMicros != DefaultQuarterNoteMicros)
+        // Round cumulative time within the current tempo segment.
+        const auto numerator = delta * TickNumerator + tempoRemainder;
+        auto value = numerator / quarterNoteMicros;
+        if (value > MaxMidiDelta)
         {
-            const auto numerator = static_cast<std::uint64_t>(delta) * TickScale * DefaultQuarterNoteMicros;
-            value = static_cast<std::uint32_t>((numerator + quarterNoteMicros / 2) / quarterNoteMicros);
+            throw std::runtime_error("MIDI delta is too large");
         }
+        tempoRemainder = numerator % quarterNoteMicros;
+        emittedTick = eventTick;
+
         if (value < 0x80)
         {
             midi.push_back(static_cast<std::uint8_t>(value));
             return;
         }
 
-        std::array<std::uint8_t, 5> encoded;
+        std::array<std::uint8_t, 4> encoded;
         auto digit = encoded.end();
         *--digit = static_cast<std::uint8_t>(value & 0x7F);
         while ((value >>= 7) != 0)
@@ -283,15 +288,12 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
         midi.insert(midi.end(), digit, encoded.end());
     };
 
-    const auto pop_note_off = [&]
+    const auto emit_note_off = [&](std::uint64_t eventTick)
     {
-        std::pop_heap(first, last, later);
-        --last;
-        return *last;
-    };
-
-    const auto append_note_off = [&](const NoteOffEvent& event)
-    {
+        std::pop_heap(noteOffs.begin(), noteOffs.end(), later);
+        const auto event = noteOffs.back();
+        noteOffs.pop_back();
+        append_delta(eventTick);
         midi.push_back(event.status);
         midi.push_back(event.note);
         midi.push_back(0x7F);
@@ -299,27 +301,17 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
 
     while (cursor < eventEnd)
     {
-        if (*cursor < 0x80)
+        while (cursor < eventEnd && *cursor < 0x80)
         {
-            std::uint32_t delay = 0;
-            while (cursor != eventEnd && *cursor == 0x7F)
-            {
-                delay += *cursor++;
-            }
-            need_bytes(cursor, eventEnd, 1, "XMI delta");
-            const auto targetTick = tick + (delay + *cursor++);
-
-            while (first != last && first->tick < targetTick)
-            {
-                const auto event = pop_note_off();
-                append_delta(static_cast<std::uint32_t>(event.tick - tick));
-                append_note_off(event);
-                tick = event.tick;
-            }
-            append_delta(static_cast<std::uint32_t>(targetTick - tick));
-            tick = targetTick;
-            expectDelta = false;
-            continue;
+            tick += *cursor++;
+        }
+        if (cursor == eventEnd)
+        {
+            break;
+        }
+        while (!noteOffs.empty() && noteOffs.front().tick <= tick)
+        {
+            emit_note_off(noteOffs.front().tick);
         }
 
         const auto* start = cursor;
@@ -328,7 +320,6 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
         if (eventSize == 0 && status != 0xFF && status != 0xF0 && status != 0xF7)
         {
             ++cursor;
-            expectDelta = true;
             continue;
         }
 
@@ -336,26 +327,17 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
         {
             need_bytes(cursor, eventEnd, 2, "meta event");
         }
-        if (expectDelta)
-        {
-            append_delta(0);
-        }
-        expectDelta = true;
-
         if (eventSize != 0)
         {
             need_bytes(cursor, eventEnd, eventSize, "event payload");
             cursor += eventSize;
+            append_delta(tick);
             midi.insert(midi.end(), start, cursor);
             if ((status & 0xF0) == 0x90)
             {
                 const auto duration = read_varlen(cursor, eventEnd);
-                if (last == noteOffs.end())
-                {
-                    throw std::runtime_error("Too many pending note-off events");
-                }
-                *last++ = {tick + duration, noteOrder++, static_cast<std::uint8_t>(status & 0x8F), start[1]};
-                std::push_heap(first, last, later);
+                noteOffs.push_back({tick + duration, noteOrder++, static_cast<std::uint8_t>(status & 0x8F), start[1]});
+                std::push_heap(noteOffs.begin(), noteOffs.end(), later);
             }
             continue;
         }
@@ -366,23 +348,40 @@ inline std::vector<std::uint8_t> convert_sequence(std::span<const std::uint8_t> 
         if (isMeta && start[1] == 0x2F)
         {
             need_bytes(cursor, eventEnd, payloadSize, "end-of-track payload");
-            while (first != last)
-            {
-                append_note_off(pop_note_off());
-                append_delta(0);
-            }
-            midi.insert(midi.end(), {0xFF, 0x2F, 0});
+            explicitEnd = true;
             break;
         }
 
         need_bytes(cursor, eventEnd, payloadSize, isMeta ? "meta payload" : "event payload");
-        if (isMeta && start[1] == 0x51 && payloadSize == 3)
+        append_delta(tick);
+        if (isMeta && start[1] == 0x51)
         {
-            quarterNoteMicros = read_be(cursor, 3);
+            if (payloadSize != 3)
+            {
+                throw std::runtime_error("Invalid MIDI tempo: expected a three-byte payload");
+            }
+            const auto tempo = read_be(cursor, 3);
+            if (tempo == 0)
+            {
+                throw std::runtime_error("Invalid MIDI tempo: zero quarter-note length");
+            }
+            if (tempo != quarterNoteMicros)
+            {
+                quarterNoteMicros = tempo;
+                tempoRemainder = tempo / 2;
+            }
         }
         cursor += payloadSize;
         midi.insert(midi.end(), start, cursor);
     }
+
+    // An explicit end sets the track boundary. At EOF, finish scheduled notes.
+    while (!noteOffs.empty())
+    {
+        emit_note_off(explicitEnd ? tick : noteOffs.front().tick);
+    }
+    append_delta(std::max(tick, emittedTick));
+    midi.insert(midi.end(), {0xFF, 0x2F, 0x00});
 
     const auto trackLength = midi.size() - MidiHeader.size();
     if (trackLength > std::numeric_limits<std::uint32_t>::max())
